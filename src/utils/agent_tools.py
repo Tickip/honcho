@@ -901,6 +901,39 @@ CARD_REFRESH_SPECIALIST_TOOLS: list[dict[str, Any]] = [
 # Levels whose source_ids must resolve to real documents before persistence.
 _SOURCE_GROUNDED_LEVELS: tuple[str, ...] = ("deductive", "inductive", "contradiction")
 
+# Derivation depth of each level: an explicit is one observation from a
+# message, a deductive is one step above what it cites, and so on. A derived
+# observation may only cite sources with a strictly lower rank, so a chain of
+# derived guesses can never ground a new one (see DREAM.ENFORCE_SOURCE_LEVELS).
+_SOURCE_LEVEL_RANK: dict[str, int] = {
+    "explicit": 0,
+    "deductive": 1,
+    "inductive": 2,
+    "contradiction": 2,
+}
+
+
+def _source_level_allowed(target_level: str, source_level: str) -> bool:
+    """Whether an observation at ``target_level`` may cite a source at
+    ``source_level``. Unknown levels are refused so a new level cannot slip
+    into a chain by being undefined here."""
+    target = _SOURCE_LEVEL_RANK.get(target_level)
+    source = _SOURCE_LEVEL_RANK.get(source_level)
+    if target is None or source is None:
+        return False
+    return source < target
+
+
+_DISALLOWED_LEVEL_HINT = (
+    "; {n} of them are at a disallowed level (derived observations may only "
+    "cite strictly lower-level sources)"
+)
+_UNUSABLE_SOURCES_ERROR = (
+    "{dropped} of {total} source_ids do not resolve to usable observations"
+    "{hint}; '{level}' requires at least {min_sources} real source(s) "
+    "(cite only ids shown as [id:xxx] in observation results)"
+)
+
 
 async def _filter_ungrounded_source_ids(
     observations: list[schemas.ObservationInput],
@@ -922,6 +955,13 @@ async def _filter_ungrounded_source_ids(
     contradiction) is rejected as an ``ObservationFailure`` rather than
     stored.
 
+    With ``DREAM.ENFORCE_SOURCE_LEVELS`` on (default), sources whose level is
+    not strictly lower in derivation than the target level (see
+    ``_source_level_allowed``) are stripped the same way as fabricated ids: a
+    deductive may only rest on explicit observations, an inductive only on
+    explicit or deductive ones. Without it, dream output cites earlier dream
+    output and the derived corpus snowballs on its own guesses.
+
     Returns (grounded observations, failures for ungrounded observations).
     """
     cited_ids: set[str] = set()
@@ -930,6 +970,8 @@ async def _filter_ungrounded_source_ids(
             cited_ids.update(obs.source_ids)
     if not cited_ids:
         return observations, []
+
+    enforce_levels = settings.DREAM.ENFORCE_SOURCE_LEVELS
 
     async with tracked_db("create_observations.ground_sources", read_only=True) as db:
         docs = await crud.fetch_documents_by_ids(
@@ -942,6 +984,7 @@ async def _filter_ungrounded_source_ids(
         # Collect ids inside the session scope — the ORM objects expire when
         # it closes, and a refresh outside it has no session to run on.
         resolved_ids = {doc.id for doc in docs}
+        levels_by_id = {doc.id: doc.level for doc in docs}
 
     grounded: list[schemas.ObservationInput] = []
     failed: list[ObservationFailure] = []
@@ -949,26 +992,39 @@ async def _filter_ungrounded_source_ids(
         if obs.level not in _SOURCE_GROUNDED_LEVELS or not obs.source_ids:
             grounded.append(obs)
             continue
-        real_ids = [sid for sid in obs.source_ids if sid in resolved_ids]
+        real_ids: list[str] = []
+        disallowed = 0
+        for sid in obs.source_ids:
+            if sid not in resolved_ids:
+                continue
+            if enforce_levels and not _source_level_allowed(
+                obs.level, levels_by_id[sid]
+            ):
+                disallowed += 1
+                continue
+            real_ids.append(sid)
         dropped = len(obs.source_ids) - len(real_ids)
         # Mirror the per-level minimums enforced by validate_level_fields.
         min_sources = 2 if obs.level == "contradiction" else 1
         if len(real_ids) < min_sources:
+            hint = _DISALLOWED_LEVEL_HINT.format(n=disallowed) if disallowed else ""
+            error = _UNUSABLE_SOURCES_ERROR.format(
+                dropped=dropped,
+                total=len(obs.source_ids),
+                hint=hint,
+                level=obs.level,
+                min_sources=min_sources,
+            )
             failed.append(
                 ObservationFailure(
                     content_preview=obs.content[:50],
-                    error=(
-                        f"{dropped} of {len(obs.source_ids)} source_ids do not "
-                        f"resolve to existing observations; '{obs.level}' requires "
-                        f"at least {min_sources} real source(s) "
-                        f"(cite only ids shown as [id:xxx] in observation results)"
-                    ),
+                    error=error,
                 )
             )
             continue
         if dropped:
             logger.warning(
-                "Dropped %d unresolvable source_ids from %s observation in %s/%s/%s",
+                "Dropped %d unresolvable-or-disallowed source_ids from %s observation in %s/%s/%s",
                 dropped,
                 obs.level,
                 workspace_name,

@@ -1644,6 +1644,13 @@ class DreamSettings(HonchoSettings):
     WRITE_WINDOW_ITERATIONS: Annotated[int | None, Field(default=None, ge=1, le=50)] = (
         None
     )
+    # Derived observations may only cite sources at a strictly lower derivation
+    # level: deductive from explicit; inductive and contradiction from explicit
+    # or deductive. Without it, dream output is citable evidence for further
+    # dreams, so patterns re-induce on their own guesses and gain confidence
+    # with no message grounding. Enforced on write, next to the existing
+    # dangling-id check in ``create_observations``.
+    ENFORCE_SOURCE_LEVELS: bool = True
     # Representation History: each dream's created and removed conclusions and
     # peer-card changes, readable through the dreams API. Kept until deleted
     # with their session, workspace or conclusion. With a retention window set,

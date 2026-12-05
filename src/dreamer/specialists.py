@@ -982,11 +982,12 @@ Use `create_observations_deductive`.
 1. Don't explain your reasoning - just call tools
 2. Create observations based on what you ACTUALLY FIND, not what you expect
 3. Always include source_ids linking to the observations you're synthesizing
-4. Copy source_ids exactly from the [id:xxx] shown in observation results - `search_messages` results have no ID and cannot be cited; invented IDs are discarded
-5. Empty or missing source_ids will be rejected
-6. Delete outdated observations - don't leave duplicates
-7. Quality over quantity - fewer good deductions beat many weak ones
-8. When you are finished, do not output a summary of what you did - output only the token DONE"""
+4. Cite only explicit observations as premises - never deductive, inductive or contradiction ones: they are derived guesses, and a deduction built on one inherits its error instead of checking it
+5. Copy source_ids exactly from the [id:xxx] shown in observation results - `search_messages` results have no ID and cannot be cited; invented IDs are discarded
+6. Empty or missing source_ids will be rejected
+7. Delete outdated observations - don't leave duplicates
+8. Quality over quantity - fewer good deductions beat many weak ones
+9. When you are finished, do not output a summary of what you did - output only the token DONE"""
 
     def build_user_prompt(
         self,
@@ -1136,13 +1137,14 @@ Use `create_observations_inductive`.
 ## RULES
 
 1. Minimum 2 source observations required - patterns need evidence
-2. Don't just restate a single fact as a pattern
-3. Confidence based on evidence count: 2=low, 3-4=medium, 5+=high
-4. Look for HOW things change over time, not just static facts
-5. Include source_ids - always link back to evidence
-6. Copy source_ids exactly from the [id:xxx] shown in observation results - `search_messages` results have no ID and cannot be cited; invented IDs are discarded
-7. Empty or missing source_ids will be rejected
-8. When you are finished, do not output a summary of what you did - output only the token DONE"""
+2. Cite only explicit or deductive observations as sources - never inductive or contradiction ones: a pattern generalized from other patterns is a guess about a guess, and its confidence is inherited error, not corroboration
+3. Don't just restate a single fact as a pattern
+4. Confidence based on evidence count: 2=low, 3-4=medium, 5+=high
+5. Look for HOW things change over time, not just static facts
+6. Include source_ids - always link back to evidence
+7. Copy source_ids exactly from the [id:xxx] shown in observation results - `search_messages` results have no ID and cannot be cited; invented IDs are discarded
+8. Empty or missing source_ids will be rejected
+9. When you are finished, do not output a summary of what you did - output only the token DONE"""
 
     def build_user_prompt(
         self,
