@@ -48,6 +48,7 @@ from src.utils.agent_tools import (
     _handle_search_messages_temporal,  # pyright: ignore[reportPrivateUsage]
     _handle_update_peer_card,  # pyright: ignore[reportPrivateUsage]
     _normalize_observation_id,  # pyright: ignore[reportPrivateUsage]
+    _source_level_allowed,  # pyright: ignore[reportPrivateUsage]
     _validate_peer_card_entry,  # pyright: ignore[reportPrivateUsage]
     create_observations,
     create_tool_executor,
@@ -944,6 +945,253 @@ class TestCreateObservations:
 
         assert isinstance(result, ObservationsCreatedResult)
         assert captured["deduplicate"] is deduplicate_setting
+
+
+@pytest.mark.asyncio
+class TestSourceLevelEnforcement:
+    """DREAM.ENFORCE_SOURCE_LEVELS (issue #1681): derived observations may
+    only cite sources at a strictly lower derivation level - deductive from
+    explicit; inductive and contradiction from explicit or deductive - so
+    dream output can never become evidence for further dreams."""
+
+    async def _make_doc(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        *,
+        level: str,
+        content: str,
+    ) -> models.Document:
+        workspace, peer1, peer2, session, messages, _ = tool_test_data
+        doc = models.Document(
+            workspace_name=workspace.name,
+            observer=peer1.name,
+            observed=peer2.name,
+            content=content,
+            embedding=[0.2] * 1536,
+            session_name=session.name,
+            level=level,
+            metadata={
+                "message_ids": [messages[0].id],
+                "message_created_at": str(messages[0].created_at),
+            },
+        )
+        db_session.add(doc)
+        # commit (not flush): the grounding filter reads through its own
+        # tracked_db session, which cannot see uncommitted rows.
+        await db_session.commit()
+        await db_session.refresh(doc)
+        return doc
+
+    async def _doc_by_content(
+        self, db_session: AsyncSession, content: str
+    ) -> models.Document | None:
+        stmt = select(models.Document).where(models.Document.content == content)
+        return (await db_session.execute(stmt)).scalar_one_or_none()
+
+    async def test_inductive_citing_inductive_source_rejected(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """The snowball case: a pattern generalized from an earlier dream
+        output is rejected, not persisted at 'high' lineage-free confidence."""
+        *_, documents = tool_test_data
+        derived = await self._make_doc(
+            db_session,
+            tool_test_data,
+            level="inductive",
+            content="Earlier dream pattern",
+        )
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations_impl(
+            ctx,
+            {
+                "observations": [
+                    {
+                        "content": "Pattern induced from a pattern",
+                        "level": "inductive",
+                        "source_ids": [derived.id],
+                        "sources": ["Earlier dream pattern"],
+                        "pattern_type": "tendency",
+                        "confidence": "low",
+                    }
+                ]
+            },
+        )
+
+        assert "Created 0 observations" in result
+        assert (
+            await self._doc_by_content(db_session, "Pattern induced from a pattern")
+            is None
+        )
+
+    async def test_inductive_mixed_sources_keeps_only_allowed_levels(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """Explicit sources survive; the inductive citation is stripped and
+        the observation persists on its allowed grounding."""
+        *_, documents = tool_test_data
+        derived = await self._make_doc(
+            db_session,
+            tool_test_data,
+            level="inductive",
+            content="Another dream pattern",
+        )
+        explicit_id = documents[0].id
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations_impl(
+            ctx,
+            {
+                "observations": [
+                    {
+                        "content": "Pattern with mixed citations",
+                        "level": "inductive",
+                        "source_ids": [explicit_id, derived.id],
+                        "sources": ["User likes coffee"],
+                        "pattern_type": "tendency",
+                        "confidence": "low",
+                    }
+                ]
+            },
+        )
+
+        assert "Created 1 observations" in result
+        doc = await self._doc_by_content(db_session, "Pattern with mixed citations")
+        assert doc is not None
+        assert doc.source_ids == [explicit_id]
+
+    async def test_deductive_citing_deductive_source_rejected(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """Deduction chains of guesses are the same snowball in disguise:
+        deductive premises must be explicit."""
+        derived = await self._make_doc(
+            db_session,
+            tool_test_data,
+            level="deductive",
+            content="Earlier deduction",
+        )
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations_impl(
+            ctx,
+            {
+                "observations": [
+                    {
+                        "content": "Deduction built on a deduction",
+                        "level": "deductive",
+                        "source_ids": [derived.id],
+                        "premises": ["Earlier deduction"],
+                    }
+                ]
+            },
+        )
+
+        assert "Created 0 observations" in result
+        assert (
+            await self._doc_by_content(db_session, "Deduction built on a deduction")
+            is None
+        )
+
+    async def test_contradiction_needs_two_allowed_sources(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+    ):
+        """One explicit plus one inductive citation leaves the contradiction
+        below its two-usable-source minimum."""
+        *_, documents = tool_test_data
+        derived = await self._make_doc(
+            db_session,
+            tool_test_data,
+            level="inductive",
+            content="Dream pattern to contradict",
+        )
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations_impl(
+            ctx,
+            {
+                "observations": [
+                    {
+                        "content": "Contradiction citing one real one derived",
+                        "level": "contradiction",
+                        "source_ids": [documents[0].id, derived.id],
+                        "sources": ["User likes coffee", "Dream pattern"],
+                    }
+                ]
+            },
+        )
+
+        assert "Created 0 observations" in result
+
+    async def test_flag_off_restores_previous_behavior(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """DREAM.ENFORCE_SOURCE_LEVELS=false is the escape hatch: level
+        filtering stops, existence checking stays."""
+        derived = await self._make_doc(
+            db_session,
+            tool_test_data,
+            level="inductive",
+            content="Dream pattern with flag off",
+        )
+        monkeypatch.setattr(settings.DREAM, "ENFORCE_SOURCE_LEVELS", False)
+        ctx = make_tool_context(current_messages=None)
+
+        result = await _handle_create_observations_impl(
+            ctx,
+            {
+                "observations": [
+                    {
+                        "content": "Pattern citing a pattern with flag off",
+                        "level": "inductive",
+                        "source_ids": [derived.id],
+                        "sources": ["Dream pattern with flag off"],
+                        "pattern_type": "tendency",
+                        "confidence": "low",
+                    }
+                ]
+            },
+        )
+
+        assert "Created 1 observations" in result
+        doc = await self._doc_by_content(
+            db_session, "Pattern citing a pattern with flag off"
+        )
+        assert doc is not None
+        assert doc.source_ids == [derived.id]
+
+
+class TestSourceLevelAllowedPolicy:
+    """Pure policy: strictly-lower wins; equal/higher/unknown refused."""
+
+    def test_source_level_allowed_matrix(self):
+        assert _source_level_allowed("deductive", "explicit")
+        assert _source_level_allowed("inductive", "explicit")
+        assert _source_level_allowed("inductive", "deductive")
+        assert _source_level_allowed("contradiction", "deductive")
+        assert not _source_level_allowed("inductive", "inductive")
+        assert not _source_level_allowed("deductive", "deductive")
+        assert not _source_level_allowed("deductive", "inductive")
+        assert not _source_level_allowed("inductive", "contradiction")
+        assert not _source_level_allowed("contradiction", "inductive")
+        assert not _source_level_allowed("future-level", "explicit")
 
 
 class TestNormalizeObservationId:
